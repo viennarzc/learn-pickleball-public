@@ -1,10 +1,10 @@
 # Architecture and maintainer guide
 
-Verified against the working tree on 2026-11-12. This describes the current implementation. [UI/UX recommendations](UI_UX_RECOMMENDATIONS.md) describe proposed future changes.
+Verified against the working tree on 2026-11-30. This describes the current implementation. [UI/UX recommendations](UI_UX_RECOMMENDATIONS.md) describe proposed future changes.
 
 ## System at a glance
 
-Learn Pickleball is a static, browser-rendered learning app with separately authored public articles. It uses native JavaScript modules, HTML, and CSS—not React, a bundler, or a server-rendered framework. Vercel supplies hosting, request middleware, and two SEO response functions. Learning progress stays in browser local storage; there is no application account service, database, or progress API in this codebase.
+Learn Pickleball is a static, browser-rendered learning app with separately authored public articles. It uses native JavaScript modules, HTML, and CSS—not React, a bundler, or a server-rendered framework. Vercel supplies hosting, request middleware, and two SEO response functions. Learning progress stays in browser IndexedDB; there is no application account service, server-side progress database, or progress API in this codebase.
 
 ```mermaid
 flowchart TD
@@ -17,8 +17,9 @@ flowchart TD
     S --> A[Interactive app: app.js]
     S --> P[Public articles and seo.js]
     A --> C[Curriculum, sources, Library and aliases]
-    A --> G[Progress module]
-    G <--> L[Browser localStorage v2]
+    A --> G[Progress service and repository]
+    G <--> L[IndexedDB progress store]
+    G --> O[Legacy LocalStorage reader]
     A --> D[DOM rendering and delegated events]
 ```
 
@@ -30,9 +31,10 @@ The diagram groups infrastructure responsibilities; it is not a claim about the 
 |---|---|---|
 | App shell and presentation | [index.html](../index.html), [styles.css](../styles.css) | Loads the module, fonts/styles, skip link, storage notice, and live toast region. CSS handles responsive navigation and reduced motion. |
 | Navigation routing | [routing/simple-router.js](../routing/simple-router.js) | The route table (`ROUTES`: path → view, nav tab, title, one comment per route), the navigation tabs (`NAV_ITEMS`), hash parsing, route matching with `:params`, and link building. It knows nothing about rendering or progress. |
-| Rendering, interactions | [app.js](../app.js) | Maps each router view name to a render function, renders HTML strings into `#app`, handles delegated actions, selects the next lesson, enforces gates, and awards keepsakes. UI and domain orchestration currently share one module. |
+| Rendering, interactions | [app.js](../app.js) | Maps router views to render functions, handles delegated actions, selects the next lesson, enforces presentation gates, and displays storage and learning outcomes. |
 | Learning content | [content/curriculum.js](../content/curriculum.js) | Seven units, 29 lessons (20 core), page/activity data, prerequisites, sources, entry routes, Library records, and old lesson aliases. Stable IDs connect content to persisted progress. |
-| Local state | [content/progress.js](../content/progress.js), [content/progress-store.js](../content/progress-store.js) | Progress data helpers and lock-coordinated local storage updates, migration, and recovery. |
+| Progress service | [content/progress.js](../content/progress.js), [content/progress-service.js](../content/progress-service.js) | Progress data helpers and synchronous learning action reducers. |
+| Progress repository and adapter | [content/progress-store.js](../content/progress-store.js), [content/indexeddb-adapter.js](../content/indexeddb-adapter.js) | Transactional saves, import and recovery policy, refresh hints, database lifecycle, and errors. |
 | Public discovery | [learn-pickleball/](../learn-pickleball/), [public.css](../public.css), [seo.js](../seo.js) | Static article content and metadata, with links into interactive lessons. Browser script adjusts canonical/social URLs to the current origin and adds JSON-LD. |
 | SEO responses | [api/robots.js](../api/robots.js), [api/sitemap.js](../api/sitemap.js), [api/seo-pages.js](../api/seo-pages.js) | Plain-text robots and XML sitemap, sharing a six-URL registry including `/`. No learner state is involved. |
 | Hosting and request policy | [vercel.json](../vercel.json), [.vercelignore](../.vercelignore), [middleware.js](../middleware.js), [proxy.js](../proxy.js) | Validation build, root static output, deployment exclusions, rewrites, security headers, and user-agent guard. Dashboard configuration is a separate operational concern. |
@@ -40,9 +42,9 @@ The diagram groups infrastructure responsibilities; it is not a claim about the 
 
 ### Browser flow
 
-1. `index.html` loads `seo.js` and the `app.js` ES module. The app imports curriculum and progress helpers and loads normalized v2 state.
-2. `render()` asks the router which view the hash points to, renders that screen, replaces `#app.innerHTML`, stores `lastViewedRoute`, updates the title, and optionally focuses the main region. A saved route is a record, not automatic full-session restoration.
-3. Document-level click/input/keyboard handlers read `data-action` attributes. Progress actions acquire a Web Lock, update the latest stored state, and then render the committed result. `hashchange` clears transient answer selections and renders with main focus.
+1. `index.html` loads `seo.js` and the `app.js` ES module. Navigation is available while the repository loads progress or waits for an import choice.
+2. `render()` asks the router which view the hash points to, replaces `#app.innerHTML`, updates the title, and optionally focuses the main region. Rendering and navigation do not save progress.
+3. Document-level click/input/keyboard handlers create progress actions. The repository applies each action to the latest record in an IndexedDB transaction and returns the committed result. `hashchange` clears transient answer selections and renders with main focus.
 4. Completing all required lesson pages marks the concept understood. Optional references and voluntary practice do not block concept completion. Correct answers record completion; reading pages use an explicit completion action.
 5. Next-lesson selection tries the active playlist, then a recommended unit, then the remaining available lessons. Prerequisites and diagnostic access govern availability. Completed lessons remain reviewable.
 
@@ -67,18 +69,17 @@ Compatibility routes: `#/home` opens home; `#/court` and `#/quiz` open Court Lab
 
 ### Progress and failure behavior
 
-The current app stores v2 progress in **`learn-pickleball:v2:coordinated`**. On the first saved action it copies the previous `learn-pickleball:v2` record and leaves that original in place for older tabs and recovery. Each study condition gets its own coordinated key and lock. The record also tracks a reset generation and any copies retained after resolving an older-tab conflict.
+The app stores records in the **`learn-pickleball-progress`** IndexedDB database, schema version 1, in the `progress` object store. Each normal or study namespace has its own record and format version 1. The retained v2 LocalStorage keys are read during initialization and compatibility checks. A missing database record with surviving v2 data requires an explicit import or start-fresh choice. The v1 key is not imported.
 
-- A short-lived exclusive Web Lock serializes each action's read, update, and write. Rendering and navigation do not save progress. Storage events refresh other tabs but are not used for mutual exclusion. An action queued before a reset is rejected when its generation is stale.
-- Older tabs do not use the lock. If their legacy key changes after migration, new tabs pause writes and ask the learner to reload older tabs and choose a copy. Both copies are retained in the coordinated record; the Progress page can download them as JSON. Repeated changes by an old tab trigger the choice again.
-- Malformed or incompatible records are not overwritten. If safe storage or Web Locks are unavailable, learning can continue in memory for that tab, with a notice that changes will not survive a reload. A failed reset leaves the displayed and stored progress unchanged.
-- Reset writes fresh coordinated progress and advances its generation; it clears conflict recovery copies but leaves the pre-update v2 copy and v1 data in local storage. Storage is origin- and browser-specific, with no account or cross-device sync.
-- Unknown lesson records are preserved by the coordinated store, although normalizing known fields is not comprehensive schema validation. The old `loadProgress` and `saveProgress` helpers remain for legacy contracts and must not be used for current app writes.
-- Required-page progress and attempts persist; current answer selections, Library query/filter state, active court feedback, and modal state are transient; unit disclosure choices live only for the browser session. Reload is not exact visual-session restoration.
-- Court Lab completion requires visits to kitchen, service, and baseline plus the correct map check. That gate also completes linked Court Lab lesson pages. Normalization invalidates earlier v2 exploration-only completion.
-- Selected concept completions award keepsakes; not every lesson has a sticker. Practice records are separate from concept completion and are not a skill rating.
+- Each action reads and updates the latest record in a `readwrite` transaction. The app treats transaction completion as the save result. Record identity and reset generation reject stale actions, and placement workflow metadata protects newer diagnostic answers from stale clearing actions.
+- BroadcastChannel messages are refresh hints. Tabs reread on hints, page show, and return to visibility. Storage events trigger a check of both retained v2 keys. If either changes, saves pause for an explicit recovery choice. IndexedDB and LocalStorage cannot share a transaction, so an older write that is overwritten before observation may be missed.
+- A confirmed failed write keeps the action in session memory and offers retry. Retry removes each action only after it commits. An uncertain outcome is held for review and download to avoid duplicating attempts or practice logs. A failed reset leaves saved progress intact.
+- Reset advances the generation and clears the active namespace's recovery copies. Retained LocalStorage and v1 keys remain in the browser. Recovery copies can be downloaded or explicitly removed. Malformed and incompatible records are preserved and offered for download.
+- Unknown top-level progress fields, known-lesson extensions, and unknown lesson records survive normal saves. Curriculum identifiers still require an explicit compatibility plan when changed.
+- Required pages and attempts persist. Current answer selections, Library query/filter state, active court feedback, and modal state are transient. Unit disclosure choices live only for the browser session.
+- Court Lab completion requires all three zones and the map check. Selected concept completions award keepsakes. Practice records remain separate from concept completion.
 
-No service worker or offline app cache is implemented. Local progress persistence should not be described as guaranteed offline availability.
+Browser storage is tied to an origin and profile, and it can be cleared or evicted. There is no account, cross-device sync, or service worker. See [progress storage maintainer notes](PROGRESS_STORAGE_MAINTAINER.md) for migration, recovery, and validation responsibilities.
 
 ## Hosting, SEO, and infrastructure
 

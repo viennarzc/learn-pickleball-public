@@ -198,13 +198,13 @@ export function recordPage(progress, lessonId, pageId, { required = true } = {})
 export function recordAttempt(progress, lessonId, activityId, correct) {
   const lesson = getLessonProgress(progress, lessonId);
   const previous = lesson.attempts[activityId] || { count: 0, correct: false };
-  const attempt = { count: previous.count + 1, correct: previous.correct || Boolean(correct) };
+  const attempt = { ...previous, count: previous.count + 1, correct: previous.correct || Boolean(correct) };
   lesson.attempts[activityId] = attempt;
   return attempt;
 }
 
-export function recordPractice(progress, lessonId, mode) {
-  const entry = { lessonId, mode, at: new Date().toISOString() };
+export function recordPractice(progress, lessonId, mode, at = new Date().toISOString()) {
+  const entry = { lessonId, mode, at };
   getLessonProgress(progress, lessonId).practiceLogs.push(entry);
   progress.practiceLogs.push(entry);
   return entry;

@@ -27,9 +27,17 @@
     <div id="storage-notice" class="storage-notice" hidden>
       <span data-storage-message role="status" aria-live="polite"></span>
       <div data-storage-recovery hidden>
-        <button class="button button-secondary" type="button" data-action="legacy-keep">Keep current progress</button>
-        <button class="button button-secondary" type="button" data-action="legacy-use">Use older-tab progress</button>
+        <button class="button button-secondary" type="button" data-action="storage-current">Keep saved progress</button>
+        <button class="button button-secondary" type="button" data-action="storage-plain">Use earlier progress</button>
+        <button class="button button-secondary" type="button" data-action="storage-coordinated">Use coordinated copy</button>
+        <button class="button button-secondary" type="button" data-action="storage-fresh">Start fresh</button>
+        <button class="button button-quiet" type="button" data-action="cleanup-recovery" hidden>Remove saved recovery copies</button>
       </div>
+      <button class="button button-quiet" type="button" data-action="storage-retry" hidden>Retry saving</button>
+      <button class="button button-quiet" type="button" data-action="storage-session" hidden>Continue in this tab</button>
+      <button class="button button-quiet" type="button" data-action="download-storage" hidden>Download available data</button>
+      <button class="button button-quiet" type="button" data-action="review-saved" hidden>View saved progress</button>
+      <button class="button button-quiet" type="button" data-action="review-session" hidden>Return to unsaved work</button>
     </div>
     <div id="app"></div>
     <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
@@ -40,6 +48,6 @@
       </main>
     </noscript>
     <script defer src="seo.js?v=1"></script>
-    <script type="module" src="app.js?v=26"></script>
+    <script type="module" src="app.js?v=27"></script>
   </body>
 </html>

@@ -3,9 +3,10 @@ import { readdir, readFile, stat } from "node:fs/promises";
 
 const root = new URL("../", import.meta.url);
 const app = await readFile(new URL("../app.js", import.meta.url), "utf8");
+const service = await readFile(new URL("../content/progress-service.js", import.meta.url), "utf8");
 const stickerDirectory = new URL("../assets/stickers/", import.meta.url);
 const assets = (await readdir(stickerDirectory)).filter((name) => name.endsWith(".png")).map((name) => `assets/stickers/${name}`);
-const mappedAssets = [...app.matchAll(/asset:\s*"(assets\/stickers\/[^\"]+\.png)"/g)].map((match) => match[1]);
+const mappedAssets = [...service.matchAll(/asset:\s*"(assets\/stickers\/[^\"]+\.png)"/g)].map((match) => match[1]);
 
 assert.equal(assets.length, 15, "The illustration library should retain all 15 local sticker assets");
 assert.equal(new Set(assets).size, assets.length, "sticker asset paths should be unique");

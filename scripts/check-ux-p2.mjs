@@ -5,6 +5,8 @@ import * as scoring from "../content/scoring-walkthrough.js";
 import * as curriculum from "../content/curriculum.js";
 import * as routing from "../routing/simple-router.js";
 import * as progressStoreModule from "../content/progress-store.js";
+import * as progressServiceModule from "../content/progress-service.js";
+import { createMemoryProgressStore } from "../tests/helpers/memory-progress-store.js";
 import * as storage from "../content/progress.js";
 
 const code = (await readFile(new URL("../app.js", import.meta.url), "utf8"))
@@ -23,9 +25,9 @@ function start(search, hash = "#/learn") {
   const app = { innerHTML: "" };
   const window = { navigator: { locks: { request: (_name, _options, callback) => Promise.resolve().then(callback) } }, location: { search, hash }, localStorage, sessionStorage, addEventListener() {}, history: { replaceState(_state, _title, url) { window.location.hash = url; } } };
   globalThis.window = window;
-  const context = { ...curriculum, ...storage, ...progressStoreModule, ...routing, ...scoring, URLSearchParams, console, setTimeout, clearTimeout, window, document: { querySelector: (selector) => selector === "#app" ? app : null, addEventListener() {}, title: "" }, requestAnimationFrame() {} };
+  const context = { ...curriculum, ...storage, ...progressStoreModule, ...progressServiceModule, createProgressStore: createMemoryProgressStore, ...routing, ...scoring, URLSearchParams, console, setTimeout, clearTimeout, window, document: { querySelector: (selector) => selector === "#app" ? app : null, addEventListener() {}, title: "" }, requestAnimationFrame() {} };
   vm.createContext(context);
-  vm.runInContext(code + `\nglobalThis.test = { render, handleAction, rememberUnit, situations, getProgress: () => progress, seedProgress: (value) => { progress = value; progressGeneration = 0; sessionOnly = false; window.localStorage.setItem(progressStore.recordKey, JSON.stringify({ schema: 1, generation: 0, progress: value, legacyRaw: window.localStorage.getItem(currentProgressKey), recovery: [] })); } };`, context);
+  vm.runInContext(code + `\nprogressLoading = false; setProgressSnapshot(progressStore.read()); globalThis.test = { getStored: () => progressStore.read().record, render, handleAction, rememberUnit, situations, getProgress: () => progress, seedProgress: (value) => { sessionOnly = false; progressLoading = false; setProgressSnapshot(progressStore.seed(value)); } };`, context);
   return { app, window, ...context.test, act(dataset) { return context.test.handleAction({ target: { closest: () => ({ dataset }) } }); } };
 }
 
@@ -80,8 +82,8 @@ for (const value of [0, 1, 2]) {
   assert.match(discovery.app.innerHTML, new RegExp(`points to Unit ${value === 2 ? 6 : 4}`));
 }
 assert.equal(local.get(storage.STORE_KEY), normalBefore);
-assert.ok(local.has(progressStoreModule.coordinatedKey(storage.progressKey("discovery"))));
-assert.deepEqual(JSON.parse(local.get(progressStoreModule.coordinatedKey(storage.progressKey("discovery")))).progress.lessonProgress["court-orientation"].requiredPages, ["why-court"]);
+assert.ok(discovery.getStored());
+assert.deepEqual(discovery.getStored().progress.lessonProgress["court-orientation"].requiredPages, ["why-court"]);
 discovery.rememberUnit("unit-1", true);
 discovery.window.location.hash = "#/progress";
 await discovery.act({ action: "reset-confirm" });
