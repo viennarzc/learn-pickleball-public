@@ -258,6 +258,8 @@ for (const viewport of [
     try {
       await page.goto(`${server.url}/#/scoring`);
       await page.waitFor('document.querySelector("main")?.dataset.view === "scoring"');
+      // The storage loading notice can move the controls when initialization finishes.
+      await page.waitFor('document.querySelector("#storage-notice")?.hidden');
       await page.evaluate('document.documentElement.style.scrollBehavior = "auto"');
       assert.equal(await page.evaluate(`!!document.querySelector('${walkDiagram} .scoring-serve-ball')`), false);
       for (const format of ["doubles", "singles"]) {
