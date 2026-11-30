@@ -16,12 +16,9 @@ import {
   createFreshProgress,
   studyCondition,
   progressKey,
-  getLessonProgress,
-  recordPage,
-  recordAttempt,
-  recordPractice,
-} from "./content/progress.js";
-import { createProgressStore } from "./content/progress-store.js";
+} from "./content/progress.js?v=27";
+import { createProgressStore } from "./content/progress-store.js?v=27";
+import { applyProgressAction, stickers } from "./content/progress-service.js?v=27";
 import { parseRoute, matchRoute, href, titled, NAV_ITEMS } from "./routing/simple-router.js";
 import { renderScoringWalkthrough, mountScoringWalkthrough } from "./content/scoring-walkthrough.js";
 
@@ -59,16 +56,6 @@ const diagnosticQuestions = [
   { id: "control", prompt: "How settled do your dink, volley, or reset choices feel?", options: ["I am learning", "Sometimes steady", "Usually steady"] },
   { id: "pressure", prompt: "What are you ready to practise next?", options: ["Reliable basics", "Point construction", "Pressure and partner systems"] },
 ];
-const stickers = {
-  "court-orientation": { id: "court-explorer", title: "Court Explorer", asset: "assets/stickers/court-explorer.png" },
-  "ready-position": { id: "ready-set", title: "Ready, Set", asset: "assets/stickers/ready-set.png" },
-  "serve-placement": { id: "serve-compass", title: "Serve Compass", asset: "assets/stickers/serve-compass.png" },
-  "opening-rally": { id: "rally-rhythm", title: "Rally Rhythm", asset: "assets/stickers/rally-rhythm.png" },
-  "doubles-scoring": { id: "score-caller", title: "Score Caller", asset: "assets/stickers/score-caller.png" },
-  "third-shot-choice": { id: "soft-touch", title: "Soft Touch", asset: "assets/stickers/soft-touch.png" },
-  "open-play": { id: "open-play-pal", title: "Open-play Pal", asset: "assets/stickers/open-play-pal.png" },
-};
-
 const situations = [
   { id: "first-game", label: "First-game basics", lessons: ["court-orientation", "equipment-safety", "ready-position", "kitchen-rule", "serve-legally", "two-bounce-opening", "first-game-rehearsal"] },
   { id: "scoring", label: "Scoring and positions", lessons: ["doubles-scoring", "rotation-positions", "side-outs-formats"] },
@@ -77,16 +64,27 @@ const situations = [
 ];
 
 let browserStorage;
+let browserDatabase;
+let browserChannel;
 try { browserStorage = window.localStorage; } catch { /* Reading remains available for this tab. */ }
+try { browserDatabase = window.indexedDB; } catch { /* Continue with an unavailable storage notice. */ }
+try { browserChannel = window.BroadcastChannel; } catch { /* Visibility changes still refresh progress. */ }
 const progressStore = createProgressStore({
   key: currentProgressKey,
   lessonIds,
   storage: browserStorage,
-  locks: window.navigator?.locks,
+  indexedDB: browserDatabase,
+  BroadcastChannel: browserChannel,
+  onStatus: (status) => showStorageNotice(status),
 });
-const initialProgress = progressStore.read();
-let progress = initialProgress.progress || createFreshProgress();
-let progressGeneration = initialProgress.generation ?? 0;
+let progress = createFreshProgress();
+let progressRecord = null;
+let progressLoading = true;
+let pendingActions = [];
+let sessionExpected = null;
+let sessionPreview = null;
+let reviewingSaved = false;
+let resetExpected = null;
 let sessionOnly = false;
 let progressQueue = Promise.resolve();
 let legacyConflict = null;
@@ -147,26 +145,52 @@ function progressSummary(value) {
 }
 
 function showStorageNotice(status, details = {}) {
-  if (status === "reset-conflict") pendingResetConflict = true;
+  if (status === "reset-conflict" || status === "placement-conflict") pendingResetConflict = true;
   const notice = document.querySelector("#storage-notice");
   if (!notice) return;
   const message = notice.querySelector("[data-storage-message]");
   const recovery = notice.querySelector("[data-storage-recovery]");
-  const older = notice.querySelector('[data-action="legacy-use"]');
   const messages = {
-    unavailable: "Progress cannot be saved right now. New changes stay in this tab only.",
-    unsupported: "This browser cannot safely save progress across tabs. New changes stay in this tab only.",
-    invalid: "Saved progress could not be read. It has been preserved; new changes stay in this tab only.",
-    "legacy-changed": `An older tab changed progress. Reload all older tabs, then choose a copy. Current: ${progressSummary(details.progress)}. Older: ${details.legacyProgress ? progressSummary(details.legacyProgress) : "unreadable"}. Both copies will be kept for recovery.`,
-    "recovery-failed": "Your choice could not be saved. Both copies remain in this browser; check browser storage and try again.",
+    loading: "Loading saved progress. You can browse while it loads.",
+    unavailable: "Progress cannot be saved right now. Retry or continue in this tab and download your work.",
+    invalid: "Saved progress could not be read. Download the available data or continue in this tab.",
+    "upgrade-blocked": "Another tab is preventing a storage update. Close or reload other tabs, then wait for this page to finish loading.",
+    "version-change": "This page needs to be reloaded for a storage update. Download any unsaved work first.",
+    "import-choice": `Earlier progress was found. Close or reload older tabs, then choose a copy to import or start fresh. Earlier: ${details.candidates?.plain ? progressSummary(details.candidates.plain) : "unavailable"}. Coordinated: ${details.candidates?.coordinated ? progressSummary(details.candidates.coordinated.progress) : "unavailable"}.${details.candidates?.recommended ? " The coordinated copy is recommended." : ""}`,
+    "legacy-changed": `An older tab changed progress. Close or reload older tabs and choose a copy. Saved: ${progressSummary(details.progress)}. Earlier: ${details.candidates?.plain ? progressSummary(details.candidates.plain) : "unavailable"}. Coordinated: ${details.candidates?.coordinated ? progressSummary(details.candidates.coordinated.progress) : "unavailable"}.`,
     "reset-conflict": "Progress changed in another tab. This change was not kept; please review and try again.",
+    "placement-conflict": "Your starting route changed in another tab. Review the latest answers and try again.",
     "reset-failed": "Progress could not be reset in browser storage. Your saved progress has not been reset.",
+    "session-only": "New progress is only in this tab. Retry saving or download your work before leaving.",
+    "unknown-outcome": "A save could not be confirmed. Download your work and review the saved copy before continuing.",
+    "reviewing-saved": "Showing saved progress. Your unsaved work is still available in this tab and in the download.",
   };
   notice.removeAttribute("hidden");
   if (message) message.textContent = messages[status] || messages.unavailable;
-  if (recovery) recovery.hidden = status !== "legacy-changed" && status !== "recovery-failed";
-  if (older) older.disabled = !details.legacyProgress;
-  if (status === "legacy-changed" || status === "recovery-failed") legacyConflict = { generation: details.generation, legacyRaw: details.legacyRaw };
+  const choosing = status === "legacy-changed" || status === "import-choice";
+  if (recovery) {
+    recovery.hidden = !choosing;
+    const current = recovery.querySelector('[data-action="storage-current"]');
+    const plain = recovery.querySelector('[data-action="storage-plain"]');
+    const coordinated = recovery.querySelector('[data-action="storage-coordinated"]');
+    const cleanup = recovery.querySelector('[data-action="cleanup-recovery"]');
+    if (current) current.hidden = status !== "legacy-changed";
+    if (plain) plain.hidden = !details.candidates?.plain;
+    if (coordinated) coordinated.hidden = !details.candidates?.coordinated;
+    if (cleanup) cleanup.hidden = !details.record?.recovery?.length;
+  }
+  const retry = notice.querySelector('[data-action="storage-retry"]');
+  const session = notice.querySelector('[data-action="storage-session"]');
+  const download = notice.querySelector('[data-action="download-storage"]');
+  const reviewSaved = notice.querySelector('[data-action="review-saved"]');
+  const reviewSession = notice.querySelector('[data-action="review-session"]');
+  if (retry) retry.hidden = !["unavailable", "session-only", "reset-failed"].includes(status);
+  if (session) session.hidden = !["unavailable", "invalid", "upgrade-blocked"].includes(status) || sessionOnly;
+  if (download) download.hidden = !["unavailable", "invalid", "session-only", "unknown-outcome", "reviewing-saved", "legacy-changed", "import-choice", "version-change"].includes(status);
+  if (reviewSaved) reviewSaved.hidden = status !== "unknown-outcome" || reviewingSaved;
+  if (reviewSession) reviewSession.hidden = !reviewingSaved;
+  if (choosing) legacyConflict = { status, sources: details.sources, id: details.record?.id,
+    generation: details.record?.generation, revision: details.record?.revision };
 }
 
 function clearStorageNotice({ acknowledgeResetConflict = false } = {}) {
@@ -176,56 +200,111 @@ function clearStorageNotice({ acknowledgeResetConflict = false } = {}) {
   document.querySelector("#storage-notice")?.setAttribute("hidden", "");
 }
 
+function setProgressSnapshot(result) {
+  if (!result?.record || !result.progress) return;
+  if (progressRecord?.id === result.record.id && progressRecord.revision > result.record.revision) return;
+  progress = result.progress;
+  progressRecord = result.record;
+}
+
+function progressToken() {
+  return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function captureProgress() {
+  if (sessionOnly) return sessionExpected && JSON.parse(JSON.stringify(sessionExpected));
+  return progressRecord && { id: progressRecord.id, generation: progressRecord.generation,
+    placement: { ...progressRecord.placement } };
+}
+
+function previewAction(action, expected, retryable) {
+  const value = applyProgressAction(progress, action);
+  pendingActions.push({ action, expected, retryable });
+  if (sessionExpected && ["set-entry", "placement-restart", "diagnostic-answer"].includes(action.type)) {
+    sessionExpected.placement.revision += 1;
+    if (action.type !== "diagnostic-answer") sessionExpected.placement.token = action.token;
+  }
+  return value;
+}
+
 function enqueueProgressTask(task) {
   const result = progressQueue.then(task);
   progressQueue = result.catch(() => {});
   return result;
 }
 
-function changeProgress(change, { reset = false } = {}) {
-  // Capture the generation when the learner acts, not when a queued task runs.
-  const expectedGeneration = progressGeneration;
-  // Earlier queued actions cannot acknowledge a warning shown after the click.
+function changeProgress(action, { reset = false } = {}) {
+  if (reviewingSaved || (progressLoading && !sessionOnly)) return Promise.resolve(null);
+  const expected = reset && resetExpected ? resetExpected : captureProgress();
   const acknowledgeResetConflict = pendingResetConflict;
-  return enqueueProgressTask(() => applyProgressChange(change, reset, expectedGeneration, acknowledgeResetConflict));
+  return enqueueProgressTask(() => applyProgressChange(action, reset, expected, acknowledgeResetConflict));
 }
 
-async function applyProgressChange(change, reset, expectedGeneration, acknowledgeResetConflict) {
+async function applyProgressChange(action, reset, expected, acknowledgeResetConflict) {
   if (sessionOnly) {
     if (reset) { showStorageNotice("reset-failed"); return null; }
-    return { value: change(progress), saved: false };
+    const value = previewAction(action, expected, Boolean(expected));
+    showStorageNotice("session-only");
+    return { value, saved: false };
   }
-  const result = await progressStore.update(expectedGeneration, change, { reset });
+  const result = await progressStore.update(expected, action, { reset });
   if (result.committed) {
-    // Another tab may have committed again before this promise was delivered.
-    const latest = progressStore.read();
-    const visible = latest.progress ? latest : result;
-    progress = visible.progress;
-    progressGeneration = visible.generation;
-    if (visible.generation !== result.generation) {
+    const latest = await progressStore.load();
+    if (!latest.progress) {
+      showStorageNotice(latest.status, latest);
+      render();
+      return null;
+    }
+    const visible = latest;
+    setProgressSnapshot(visible);
+    if (visible.record?.id !== result.record?.id || visible.generation !== result.generation) {
       showStorageNotice("reset-conflict");
       render();
       return null;
     }
-    if (visible.status === "legacy-changed") showStorageNotice(visible.status, visible);
-    else if (visible.status === "ready") clearStorageNotice({ acknowledgeResetConflict });
-    else showStorageNotice("unavailable");
+    if (visible.status === "ready") clearStorageNotice({ acknowledgeResetConflict });
+    else showStorageNotice(visible.status, visible);
     return { value: result.value, saved: true };
   }
-  if (result.progress) {
-    progress = result.progress;
-    progressGeneration = result.generation;
-  }
-  if (result.status === "legacy-changed" || result.status === "reset-conflict") {
+  setProgressSnapshot(result);
+  if (["legacy-changed", "reset-conflict", "placement-conflict", "import-choice"].includes(result.status)) {
     showStorageNotice(result.status, result);
     render();
     return null;
   }
   if (reset) { showStorageNotice("reset-failed"); return null; }
-  // Keep the experience usable without risking an unlocked or destructive write.
+  progress = JSON.parse(JSON.stringify(progress));
+  sessionExpected = expected && JSON.parse(JSON.stringify(expected));
   sessionOnly = true;
-  showStorageNotice(result.status);
-  return { value: change(progress), saved: false };
+  const value = previewAction(action, expected, Boolean(expected && result.confirmedAbort));
+  showStorageNotice(result.confirmedAbort ? "session-only" : "unknown-outcome");
+  return { value, saved: false };
+}
+
+async function retryProgress() {
+  const latest = await progressStore.load();
+  if (latest.status !== "ready") { showStorageNotice(latest.status, latest); return; }
+  if (pendingActions.some((entry) => !entry.retryable)) { showStorageNotice("unknown-outcome"); return; }
+  while (pendingActions.length) {
+    const entry = pendingActions[0];
+    const result = await progressStore.update(entry.expected, entry.action);
+    if (!result.committed) {
+      if (!result.confirmedAbort && result.status === "unavailable") entry.retryable = false;
+      showStorageNotice(result.status === "ready" ? "session-only" : result.status, result);
+      return;
+    }
+    pendingActions.shift();
+    progressRecord = result.record;
+    if (result.status !== "ready") { showStorageNotice(result.status, result); return; }
+  }
+  sessionOnly = false;
+  sessionExpected = null;
+  progressLoading = false;
+  const visible = await progressStore.load();
+  setProgressSnapshot(visible);
+  if (visible.status === "ready") clearStorageNotice();
+  else showStorageNotice(visible.status, visible);
+  render();
 }
 
 function getEntry(id) {
@@ -314,27 +393,6 @@ function getNextLesson() {
   const suggested = recommendedUnit && curriculumUnits.find((unit) => unit.number === recommendedUnit || unit.id === recommendedUnit);
   const candidates = [...(suggested?.lessons || []), ...lessons];
   return candidates.find((lesson) => isLessonAvailable(lesson) && !isLessonComplete(lesson)) || null;
-}
-
-function updateConceptStatus(state, lesson) {
-  const stored = getLessonProgress(state, lesson.id);
-  const complete = requiredPages(lesson).every((page) => stored.requiredPages.includes(page.id));
-  if (complete && !stored.conceptUnderstood) {
-    stored.conceptUnderstood = true;
-    const sticker = stickers[lesson.id];
-    if (sticker && !state.earnedStickers.includes(sticker.id)) {
-      state.earnedStickers.push(sticker.id);
-      return sticker;
-    }
-  }
-  return null;
-}
-
-function recordLessonPage(lesson, page, required = page.required !== false, state = progress) {
-  const wasComplete = Boolean(state.lessonProgress[lesson.id]?.conceptUnderstood);
-  recordPage(state, lesson.id, page.id, { required });
-  const sticker = updateConceptStatus(state, lesson);
-  return { sticker, completed: !wasComplete && Boolean(state.lessonProgress[lesson.id]?.conceptUnderstood) };
 }
 
 function finishLessonPage(lesson, page, required, result) {
@@ -805,7 +863,7 @@ function renderProgress(route) {
     ? `<a class="button button-primary" href="${href(`/lesson/${next.id}`)}">Resume: ${escapeHtml(next.title)}</a>`
     : study ? '<a class="button button-primary" href="#/library?view=skills">Choose a review</a>' : refresherLink("Quick refresher", { primary: true });
   const actions = study ? resumeAction : `<div class="progress-actions">${resumeAction}<div class="button-row"><a class="button button-quiet" href="#/learn?review=completed">Review completed lessons</a>${next ? refresherLink() : ""}</div></div>`;
-  return renderShell(`<section class="page"><div class="progress-head"><div><p class="eyebrow">Progress</p><h1>Small wins, useful next steps.</h1><p class="lede">Progress is saved in this browser on this device and does not sync. ${resumeCue ? `${resumeCue} ` : ""}Clearing browser data can erase progress. It is not a rating.</p></div>${actions}</div><div class="progress-summary"><div><strong>${complete}</strong><span>concept steps understood</span></div><div><strong>${practiceCount()}</strong><span>practice logs</span></div><div><strong>${earned.length}</strong><span>keepsakes earned</span></div></div><div class="progress-layout"><section><h2>Continue building</h2><div class="progress-list">${lessons.filter((lesson) => isLessonAvailable(lesson) && !isLessonComplete(lesson)).slice(0, 4).map((lesson) => `<a class="progress-row" href="${href(`/lesson/${lesson.id}`)}"><span><strong>${escapeHtml(lesson.title)}</strong><p>${escapeHtml(lesson.outcome || lesson.summary)}</p></span><span class="status is-current">Open</span></a>`).join("") || '<p class="muted">Your core path is complete. Optional deep dives are ready in Learn and Library.</p>'}</div>${hasRecoveryCopies ? '<p>Earlier progress copies are available after resolving a conflict. <button type="button" class="button button-quiet" data-action="download-recovery">Download recovery copies</button></p>' : ""}<details class="reset-details" ${resetArmed ? "open" : ""}><summary>Reset this device’s v2 learning progress</summary><p>This clears current progress and conflict recovery copies. A copy from before the multi-tab update may remain in this browser; older tabs and v1 data are not changed.</p>${resetArmed ? '<div class="button-row"><button class="button button-danger" type="button" data-action="reset-confirm">Reset fresh path</button><button class="button button-quiet" type="button" data-action="reset-cancel">Cancel</button></div>' : '<button class="button button-quiet" type="button" data-action="reset-arm">Reset progress</button>'}</details></section><aside class="progress-aside"><p class="eyebrow">Learning keepsakes</p><h2>${earned.length ? "A few moments worth remembering." : "Your first keepsake will appear here."}</h2>${earned.slice(-3).map((sticker) => `<div class="sticker-line"><img src="${escapeHtml(sticker.asset)}" alt="${escapeHtml(sticker.title)} sticker" /><span><strong>${escapeHtml(sticker.title)}</strong><br /><span class="muted">Earned after a concept step</span></span></div>`).join("") || '<p class="muted">Complete one concept check or explore the Court Lab to collect a small reminder of what you learned.</p>'}</aside></div></section>`, route);
+  return renderShell(`<section class="page"><div class="progress-head"><div><p class="eyebrow">Progress</p><h1>Small wins, useful next steps.</h1><p class="lede">Progress is saved in this browser on this device and does not sync. ${resumeCue ? `${resumeCue} ` : ""}Clearing browser data can erase progress. It is not a rating.</p></div>${actions}</div><div class="progress-summary"><div><strong>${complete}</strong><span>concept steps understood</span></div><div><strong>${practiceCount()}</strong><span>practice logs</span></div><div><strong>${earned.length}</strong><span>keepsakes earned</span></div></div><div class="progress-layout"><section><h2>Continue building</h2><div class="progress-list">${lessons.filter((lesson) => isLessonAvailable(lesson) && !isLessonComplete(lesson)).slice(0, 4).map((lesson) => `<a class="progress-row" href="${href(`/lesson/${lesson.id}`)}"><span><strong>${escapeHtml(lesson.title)}</strong><p>${escapeHtml(lesson.outcome || lesson.summary)}</p></span><span class="status is-current">Open</span></a>`).join("") || '<p class="muted">Your core path is complete. Optional deep dives are ready in Learn and Library.</p>'}</div>${hasRecoveryCopies ? '<p>Earlier progress copies are available after resolving a conflict. <button type="button" class="button button-quiet" data-action="download-recovery">Download recovery copies</button> <button type="button" class="button button-quiet" data-action="cleanup-recovery">Remove recovery copies</button></p>' : ""}<details class="reset-details" ${resetArmed ? "open" : ""}><summary>Reset this device’s v2 learning progress</summary><p>This clears saved progress and recovery copies for this learning path. Earlier LocalStorage copies remain available for review.</p>${resetArmed ? '<div class="button-row"><button class="button button-danger" type="button" data-action="reset-confirm">Reset fresh path</button><button class="button button-quiet" type="button" data-action="reset-cancel">Cancel</button></div>' : '<button class="button button-quiet" type="button" data-action="reset-arm">Reset progress</button>'}</details></section><aside class="progress-aside"><p class="eyebrow">Learning keepsakes</p><h2>${earned.length ? "A few moments worth remembering." : "Your first keepsake will appear here."}</h2>${earned.slice(-3).map((sticker) => `<div class="sticker-line"><img src="${escapeHtml(sticker.asset)}" alt="${escapeHtml(sticker.title)} sticker" /><span><strong>${escapeHtml(sticker.title)}</strong><br /><span class="muted">Earned after a concept step</span></span></div>`).join("") || '<p class="muted">Complete one concept check or explore the Court Lab to collect a small reminder of what you learned.</p>'}</aside></div></section>`, route);
 }
 
 function renderNotFound(route) {
@@ -888,30 +946,10 @@ function showToast(message) {
   toastTimer = setTimeout(() => region.classList.remove("is-visible"), 2800);
 }
 
-function markCourtLabPagesComplete(state) {
-  const results = [];
-  lessons.forEach((lesson) => (lesson.pages || []).filter((page) => page.activity?.kind === "court-lab").forEach((page) => results.push(recordLessonPage(lesson, page, page.required !== false, state))));
-  return results;
-}
-
-function completeCourtLabGate(state) {
-  if (!hasCourtZones(state) || !state.courtKnowledgePassed || state.courtExplored) return null;
-  state.courtExplored = true;
-  const results = markCourtLabPagesComplete(state);
-  const sticker = { id: "court-explorer", title: "Court Explorer", asset: "assets/stickers/court-explorer.png" };
-  if (!state.earnedStickers.includes(sticker.id)) {
-    state.earnedStickers.push(sticker.id);
-    return sticker;
-  }
-  return results.find((result) => result.sticker)?.sticker || null;
-}
-
 async function handleCourtZone(target) {
   const zone = target.dataset.zone;
   const category = target.dataset.category;
-  const result = await changeProgress((state) => {
-    if (!state.courtVisited.includes(category)) state.courtVisited.push(category);
-  });
+  const result = await changeProgress({ type: "court-zone", category });
   if (!result) return;
   activeCourtZone = zone;
   if (courtMode === "serve") courtFeedback = { correct: zone === "top-right-service", text: zone === "top-right-service" ? "Correct. From the lower-left baseline, the serve travels across the net and centreline to the top-right service court." : "Trace across the net and centreline. The opposite service court is the target." };
@@ -937,10 +975,11 @@ async function handleAction(event) {
   if (!target) return;
   const action = target.dataset.action;
   if (action === "sticker-dismiss") { activeSticker = null; const lessonFocus = pendingLessonFocus; pendingLessonFocus = null; render({ focusMain: true, lessonFocus }); return; }
-  if (action === "download-recovery") {
-    const copies = progressStore.read().record?.recovery;
-    if (!copies?.length) return;
-    const blob = new Blob([JSON.stringify({ version: 1, copies }, null, 2)], { type: "application/json" });
+  if (action === "download-recovery" || action === "download-storage") {
+    const snapshot = progressStore.read();
+    const data = { version: 1, saved: snapshot.record || snapshot.rawRecord || null,
+      sources: snapshot.sources || null, pending: pendingActions, sessionProgress: sessionOnly ? (reviewingSaved ? sessionPreview : progress) : null };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -949,45 +988,82 @@ async function handleAction(event) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     return;
   }
-  if (action === "legacy-keep" || action === "legacy-use") {
+  if (action === "storage-session") {
+    sessionExpected = captureProgress();
+    sessionOnly = true;
+    progressLoading = false;
+    progress = JSON.parse(JSON.stringify(progress));
+    showStorageNotice("session-only");
+    return;
+  }
+  if (action === "storage-retry") {
+    await enqueueProgressTask(retryProgress);
+    return;
+  }
+  if (action === "review-saved") {
+    const latest = await progressStore.load();
+    if (!latest.progress) { showStorageNotice(latest.status, latest); return; }
+    sessionPreview = progress;
+    progress = latest.progress;
+    progressRecord = latest.record;
+    reviewingSaved = true;
+    showStorageNotice("reviewing-saved");
+    render();
+    return;
+  }
+  if (action === "review-session") {
+    progress = sessionPreview;
+    sessionPreview = null;
+    reviewingSaved = false;
+    showStorageNotice("unknown-outcome");
+    render();
+    return;
+  }
+  if (action === "cleanup-recovery") {
+    const snapshot = progressStore.read();
+    if (!snapshot.record?.recovery?.length || !window.confirm("Remove saved recovery copies? Download them first if you want to keep them.")) return;
+    const expected = { id: snapshot.record.id, generation: snapshot.record.generation,
+      revision: snapshot.record.revision, sources: snapshot.sources };
+    const result = await enqueueProgressTask(() => progressStore.clearRecovery(expected));
+    if (!sessionOnly) setProgressSnapshot(result);
+    if (sessionOnly && result.status === "ready") showStorageNotice("session-only");
+    else if (result.status === "ready") clearStorageNotice();
+    else showStorageNotice(result.status, result);
+    if (result.committed) showToast("Saved recovery copies removed.");
+    render();
+    return;
+  }
+  if (["storage-current", "storage-plain", "storage-coordinated", "storage-fresh"].includes(action)) {
+    const choice = action.slice("storage-".length);
     const expected = legacyConflict;
-    const result = await enqueueProgressTask(() => progressStore.resolveLegacy(action === "legacy-keep" ? "current" : "legacy", expected));
-    if (!result.committed) {
-      if (result.status === "unavailable") {
-        const current = progressStore.read();
-        if (current.status === "legacy-changed") { showStorageNotice("recovery-failed", current); return; }
-      }
-      if (result.status === "ready") {
-        progress = result.progress;
-        progressGeneration = result.generation;
-        clearStorageNotice();
-        showToast("The progress choice was already saved in another tab.");
-        render({ focusMain: true });
-      } else {
-        if (result.progress) { progress = result.progress; progressGeneration = result.generation; render(); }
-        showStorageNotice(result.status === "invalid-legacy" ? "legacy-changed" : result.status, result);
-      }
+    const result = await enqueueProgressTask(() => expected?.status === "import-choice"
+      ? progressStore.initialize(choice, expected)
+      : progressStore.resolveLegacy(choice, expected));
+    if (!result.committed && result.status !== "ready") {
+      setProgressSnapshot(result);
+      showStorageNotice(result.status, result);
       return;
     }
-    progress = result.progress;
-    progressGeneration = result.generation;
+    if (pendingActions.length) {
+      progressRecord = result.record;
+      showStorageNotice("unknown-outcome");
+      return;
+    }
+    setProgressSnapshot(result);
+    progressLoading = false;
+    sessionOnly = false;
     pageSelections = {};
     activeSticker = null;
-    if (result.status === "legacy-changed") showStorageNotice(result.status, result);
-    else clearStorageNotice();
-    showToast("Progress choice saved. A recovery copy remains in this browser.");
+    if (result.status === "ready") clearStorageNotice();
+    else showStorageNotice(result.status, result);
+    showToast("Progress choice saved.");
     render({ focusMain: true });
     return;
   }
   if (action === "study-entry" || action === "set-entry") {
     if (action === "study-entry" && (study !== STUDY_CONDITIONS.DISCOVERY || !["first-game-essentials", "consistency"].includes(target.dataset.entry))) return;
     const entry = target.dataset.entry;
-    const result = await changeProgress((state) => {
-      state.entryRouteId = entry;
-      state.activePlaylistId = entry === "first-game-essentials" ? entry : null;
-      state.placementAnswers = {};
-      state.diagnosticAnswers = {};
-    });
+    const result = await changeProgress({ type: "set-entry", entry, token: progressToken() });
     if (!result) return;
     if (action === "study-entry") window.location.hash = "#/placement";
     else render({ focusMain: true });
@@ -996,18 +1072,12 @@ async function handleAction(event) {
   if (action === "diagnostic-answer") {
     const question = target.dataset.question;
     const value = Number(target.dataset.value);
-    const result = await changeProgress((state) => {
-      state.diagnosticAnswers[question] = value;
-      if (diagnosticQuestions.every((item) => Object.hasOwn(state.diagnosticAnswers, item.id))) {
-        const score = Object.values(state.diagnosticAnswers).reduce((sum, answer) => sum + Number(answer || 0), 0);
-        state.placementAnswers.recommendedUnit = score >= 7 ? 6 : 4;
-      }
-    });
+    const result = await changeProgress({ type: "diagnostic-answer", question, value });
     if (result) render({ focusMain: true });
     return;
   }
   if (action === "placement-restart") {
-    const result = await changeProgress((state) => { state.entryRouteId = null; state.activePlaylistId = null; state.placementAnswers = {}; state.diagnosticAnswers = {}; });
+    const result = await changeProgress({ type: "placement-restart", token: progressToken() });
     if (result) render({ focusMain: true });
     return;
   }
@@ -1017,7 +1087,7 @@ async function handleAction(event) {
     if (!lessonPage) return;
     const { lesson, page } = lessonPage;
     const required = page.required !== false;
-    const result = await changeProgress((state) => recordLessonPage(lesson, page, required, state));
+    const result = await changeProgress({ type: "page-complete", lessonId: lesson.id, pageId: page.id });
     if (!result) return;
     finishLessonPage(lesson, page, required, result.value);
     showToast(required ? "Page recorded. Continue when ready." : "Optional reference recorded.");
@@ -1027,7 +1097,7 @@ async function handleAction(event) {
   if (action === "practice-log") {
     const lessonId = target.dataset.lesson;
     const mode = target.dataset.mode || "practice";
-    const result = await changeProgress((state) => recordPractice(state, lessonId, mode));
+    const result = await changeProgress({ type: "practice-log", lessonId, mode, at: new Date().toISOString() });
     if (!result) return;
     showToast("Practice logged. It never changes your concept completion.");
     render();
@@ -1040,10 +1110,7 @@ async function handleAction(event) {
     const activity = page.activity || {};
     const index = Number(target.dataset.index);
     const correct = index === correctOptionIndex(activity);
-    const result = await changeProgress((state) => {
-      recordAttempt(state, lesson.id, activity.id || page.id, correct);
-      return correct ? recordLessonPage(lesson, page, page.required !== false, state) : null;
-    });
+    const result = await changeProgress({ type: "page-answer", lessonId: lesson.id, pageId: page.id, activityId: activity.id || page.id, correct });
     if (!result) return;
     pageSelections[activityKey(lesson, page)] = { index };
     if (correct) { finishLessonPage(lesson, page, page.required !== false, result.value); showToast("Correct. Page recorded."); }
@@ -1064,12 +1131,7 @@ async function handleAction(event) {
   if (action === "kitchen-answer") { const correct = target.dataset.answer === "yes"; courtFeedback = { correct, text: correct ? "Volley momentum counts. Landing on or in the non-volley zone after a volley is a fault." : "A volley is not over when its momentum carries the player into the kitchen." }; render(); return; }
   if (action === "court-check-answer") {
     const correct = target.dataset.answer === "right";
-    const result = await changeProgress((state) => {
-      recordAttempt(state, "court-orientation", "court-map-check", correct);
-      if (!correct) return null;
-      state.courtKnowledgePassed = true;
-      return completeCourtLabGate(state);
-    });
+    const result = await changeProgress({ type: "court-check-answer", correct });
     if (!result) return;
     if (result.value) activeSticker = result.value;
     courtFeedback = correct
@@ -1081,14 +1143,15 @@ async function handleAction(event) {
   if (action === "library-clear") { clearTimeout(searchTimer); libraryQuery = ""; libraryFilter = "All topics"; if (study === STUDY_CONDITIONS.DISCOVERY && getRoute().query.has("situation")) window.history.replaceState(null, "", "#/library?view=skills"); render(); requestAnimationFrame(() => document.querySelector('[data-input="library-query"]')?.focus()); return; }
   if (action === "library-view") { clearTimeout(searchTimer); libraryFilter = "All topics"; window.location.hash = `#/library?view=${target.dataset.view}`; return; }
   if (action === "library-filter") { clearTimeout(searchTimer); libraryFilter = target.dataset.filter; render(); requestAnimationFrame(() => [...document.querySelectorAll('[data-action="library-filter"]')].find((button) => button.dataset.filter === libraryFilter)?.focus()); return; }
-  if (action === "reset-arm") { resetArmed = true; render(); return; }
-  if (action === "reset-cancel") { resetArmed = false; render(); return; }
+  if (action === "reset-arm") { resetExpected = captureProgress(); resetArmed = true; render(); return; }
+  if (action === "reset-cancel") { resetArmed = false; resetExpected = null; render(); return; }
   if (action === "reset-confirm") {
-    const result = await changeProgress(() => {}, { reset: true });
+    const result = await changeProgress(null, { reset: true });
     if (!result) return;
     if (study) { unitDisclosure = {}; try { window.sessionStorage.removeItem(UNIT_SESSION_KEY); } catch { /* In-memory fallback. */ } }
     pageSelections = {};
     resetArmed = false;
+    resetExpected = null;
     activeSticker = null;
     showToast("Fresh v2 learning path ready.");
     render({ focusMain: true });
@@ -1135,25 +1198,32 @@ window.addEventListener("hashchange", () => {
   render({ focusMain: true });
 });
 
-// Notifications refresh the display; actions still acquire the lock before
-// modifying the latest committed record.
-function syncProgressFromStorage() {
+// Notifications are hints. Each refresh reads the latest committed record.
+async function syncProgressFromStorage() {
   if (sessionOnly) return;
-  const latest = progressStore.read();
-  if (!latest.progress) { showStorageNotice(latest.status); return; }
-  const wasReset = latest.generation !== progressGeneration;
+  const latest = await progressStore.load();
+  if (sessionOnly) return;
+  if (!latest.progress) {
+    progressLoading = true;
+    showStorageNotice(latest.status, latest);
+    return;
+  }
+  const wasReset = progressRecord && (latest.record?.id !== progressRecord.id || latest.generation !== progressRecord.generation);
   const changed = wasReset || JSON.stringify(latest.progress) !== JSON.stringify(progress);
-  progress = latest.progress;
-  progressGeneration = latest.generation;
-  if (wasReset) { pageSelections = {}; activeSticker = null; pendingLessonFocus = null; }
-  if (latest.status === "legacy-changed") showStorageNotice(latest.status, latest);
-  else clearStorageNotice();
+  setProgressSnapshot(latest);
+  progressLoading = false;
+  if (wasReset) {
+    pageSelections = {};
+    activeSticker = null;
+    pendingLessonFocus = null;
+    resetArmed = false;
+    resetExpected = null;
+  }
+  if (latest.status === "ready") clearStorageNotice();
+  else showStorageNotice(latest.status, latest);
   if (!changed) return;
-  // These views contain local, in-progress interactions that do not require a
-  // refresh to accept the new progress. Preserve them until the next route.
   if (["library", "scoring"].includes(matchRoute(getRoute()).view)) return;
 
-  // Preserve the active control when a different tab updates the view.
   const active = document.activeElement;
   const wasInsideApp = document.querySelector("#app")?.contains?.(active);
   const dataset = active?.dataset && { ...active.dataset };
@@ -1170,6 +1240,7 @@ function syncProgressFromStorage() {
   });
 }
 
+progressStore.subscribe(syncProgressFromStorage);
 window.addEventListener("storage", (event) => {
   if (event.key === null || event.key === currentProgressKey || event.key === progressStore.recordKey) syncProgressFromStorage();
 });
@@ -1177,11 +1248,5 @@ window.addEventListener("pageshow", syncProgressFromStorage);
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") syncProgressFromStorage(); });
 
 render();
-if (initialProgress.status === "legacy-changed") showStorageNotice(initialProgress.status, initialProgress);
-else if (initialProgress.status !== "ready") {
-  sessionOnly = true;
-  showStorageNotice(initialProgress.status);
-} else if (!window.navigator?.locks?.request) {
-  sessionOnly = true;
-  showStorageNotice("unsupported");
-}
+showStorageNotice("loading");
+syncProgressFromStorage();

@@ -8,6 +8,8 @@ import vm from "node:vm";
 import * as curriculum from "../../content/curriculum.js";
 import * as progressModule from "../../content/progress.js";
 import * as progressStoreModule from "../../content/progress-store.js";
+import * as progressServiceModule from "../../content/progress-service.js";
+import { createMemoryProgressStore } from "./memory-progress-store.js";
 import * as routing from "../../routing/simple-router.js";
 import * as scoring from "../../content/scoring-walkthrough.js";
 
@@ -48,9 +50,9 @@ export function loadApp({ hash = "#/", search = "" } = {}) {
   };
   const previousWindow = globalThis.window;
   globalThis.window = window; // content/progress.js reads storage through the global window
-  const context = { ...curriculum, ...progressModule, ...progressStoreModule, ...routing, ...scoring, URLSearchParams, console, setTimeout, clearTimeout, window, document, requestAnimationFrame() {} };
+  const context = { ...curriculum, ...progressModule, ...progressStoreModule, ...progressServiceModule, createProgressStore: createMemoryProgressStore, ...routing, ...scoring, URLSearchParams, console, setTimeout, clearTimeout, window, document, requestAnimationFrame() {} };
   vm.createContext(context);
-  vm.runInContext(source, context);
+  vm.runInContext(source + "\nprogressLoading = false; setProgressSnapshot(progressStore.read());", context);
 
   const rendered = [];
   for (const [view, name] of Object.entries(VIEW_FUNCTIONS)) {

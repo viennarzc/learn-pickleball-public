@@ -5,6 +5,8 @@ import * as scoring from "../content/scoring-walkthrough.js";
 import * as curriculum from "../content/curriculum.js";
 import * as routing from "../routing/simple-router.js";
 import * as progressStoreModule from "../content/progress-store.js";
+import * as progressServiceModule from "../content/progress-service.js";
+import { createMemoryProgressStore } from "../tests/helpers/memory-progress-store.js";
 import * as progressModule from "../content/progress.js";
 
 const source = (await readFile(new URL("../app.js", import.meta.url), "utf8"))
@@ -14,13 +16,13 @@ const store = new Map();
 const listeners = {};
 const app = { innerHTML: "" };
 const context = {
-  ...curriculum, ...progressModule, ...progressStoreModule, ...routing, ...scoring, URLSearchParams, console, setTimeout, clearTimeout,
+  ...curriculum, ...progressModule, ...progressStoreModule, ...progressServiceModule, createProgressStore: createMemoryProgressStore, ...routing, ...scoring, URLSearchParams, console, setTimeout, clearTimeout,
   window: { navigator: { locks: { request: (_name, _options, callback) => Promise.resolve().then(callback) } }, location: { hash: "#/" }, localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k,v) => store.set(k,v), removeItem: (k) => store.delete(k) }, sessionStorage: { getItem: (k) => session.get(k) ?? null, setItem: (k,v) => session.set(k,v) }, addEventListener() {} },
   document: { querySelector: (s) => s === "#app" ? app : null, addEventListener: (type,fn) => { listeners[type] = fn; }, title: "" },
   requestAnimationFrame() {},
 };
 vm.createContext(context);
-vm.runInContext(source + `\nglobalThis.test = { render, renderLibrary, renderSources, renderUnit, rememberUnit, handleAction, getRoute, lessonFocusAfterAction, setProgress: (value) => { progress = value; progressGeneration = 0; sessionOnly = false; window.localStorage.setItem(progressStore.recordKey, JSON.stringify({ schema: 1, generation: 0, progress: value, legacyRaw: window.localStorage.getItem(currentProgressKey), recovery: [] })); }, getProgress: () => progress, setFilter: (v) => libraryFilter = v, setQuery: (v) => libraryQuery = v, getFilter: () => libraryFilter, getQuery: () => libraryQuery };`, context);
+vm.runInContext(source + `\nprogressLoading = false; setProgressSnapshot(progressStore.read()); globalThis.test = { getStored: () => progressStore.read().record, render, renderLibrary, renderSources, renderUnit, rememberUnit, handleAction, getRoute, lessonFocusAfterAction, setProgress: (value) => { sessionOnly = false; progressLoading = false; setProgressSnapshot(progressStore.seed(value)); }, getProgress: () => progress, setFilter: (v) => libraryFilter = v, setQuery: (v) => libraryQuery = v, getFilter: () => libraryFilter, getQuery: () => libraryQuery };`, context);
 const t = context.test;
 const rules = { path: "/library", query: new URLSearchParams("view=rules") };
 assert.match(t.renderLibrary(rules), /volley momentum/);
@@ -101,7 +103,7 @@ assert.equal(focused, '[data-action="sticker-dismiss"]', "the earned keepsake ta
 assert.equal(t.getProgress().lessonProgress[orientation.id].conceptUnderstood, true);
 await act({ action: "sticker-dismiss" });
 assert.equal(focused, ".lesson-page .feedback", "closing the keepsake returns focus to the answered page");
-const savedJourney = JSON.parse(store.get(progressStoreModule.coordinatedKey(progressModule.STORE_KEY))).progress;
+const savedJourney = t.getStored().progress;
 assert.equal(savedJourney.lessonProgress[orientation.id].conceptUnderstood, true, "completion survives reload");
 assert.equal(savedJourney.lessonProgress[orientation.id].attempts["court-recall-check"].count, 2);
 
@@ -168,7 +170,7 @@ progressModule.recordPage(returning, orientation.id, firstPage.id);
 progressModule.recordAttempt(returning, orientation.id, "court-recall-check", false);
 t.setProgress(returning);
 navigate(`${refreshPath}&topic=kitchen-guide`);
-const storedBeforeReview = store.get(progressStoreModule.coordinatedKey(progressModule.STORE_KEY));
+const storedBeforeReview = JSON.stringify(t.getStored());
 const feedback = { textContent: "" };
 const choices = ["0", "1", "2"].map((index) => ({
   dataset: { action: "refresher-answer", index },
@@ -182,7 +184,7 @@ assert.match(feedback.textContent, /^Try again\. Volley momentum/);
 answer(choices[1]);
 assert.match(feedback.textContent, /^Correct\. Volley momentum/);
 assert.deepEqual(choices.map((option) => option["aria-pressed"]), ["false", "true", "false"]);
-assert.equal(store.get(progressStoreModule.coordinatedKey(progressModule.STORE_KEY)), storedBeforeReview, "Refresher answers must leave local progress untouched");
+assert.equal(JSON.stringify(t.getStored()), storedBeforeReview, "Refresher answers must leave local progress untouched");
 assert.deepEqual(JSON.parse(JSON.stringify(returning)), JSON.parse(storedBeforeReview).progress, "Refresher answers must also leave in-memory progress untouched");
 assert.match(navigate("#/"), /href="#\/lesson\/court-orientation">Resume lesson/);
 assert.match(navigate("#/lesson/court-orientation"), /data-lesson-heading>Name the lines/);

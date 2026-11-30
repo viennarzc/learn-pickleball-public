@@ -5,6 +5,8 @@ import * as scoring from "../content/scoring-walkthrough.js";
 import * as curriculum from "../content/curriculum.js";
 import * as routing from "../routing/simple-router.js";
 import * as progressStoreModule from "../content/progress-store.js";
+import * as progressServiceModule from "../content/progress-service.js";
+import { createMemoryProgressStore } from "../tests/helpers/memory-progress-store.js";
 import * as progressModule from "../content/progress.js";
 
 const source = (await readFile(new URL("../app.js", import.meta.url), "utf8"))
@@ -25,7 +27,7 @@ globalThis.window = window;
 let focused = null;
 const focusable = (id, dataset = {}) => ({ dataset, focus: () => { focused = id; } });
 const context = {
-  ...curriculum, ...progressModule, ...progressStoreModule, ...routing, ...scoring, URLSearchParams, console, setTimeout, clearTimeout, window,
+  ...curriculum, ...progressModule, ...progressStoreModule, ...progressServiceModule, createProgressStore: createMemoryProgressStore, ...routing, ...scoring, URLSearchParams, console, setTimeout, clearTimeout, window,
   document: {
     title: "",
     addEventListener: (type, fn) => { listeners[type] = fn; },
@@ -49,7 +51,7 @@ const context = {
   requestAnimationFrame: (callback) => callback(),
 };
 vm.createContext(context);
-vm.runInContext(source + `\nglobalThis.test = { render, handleAction, setProgress: (value) => { progress = value; progressGeneration = 0; sessionOnly = false; window.localStorage.setItem(progressStore.recordKey, JSON.stringify({ schema: 1, generation: 0, progress: value, legacyRaw: window.localStorage.getItem(currentProgressKey), recovery: [] })); }, getProgress: () => progress };`, context);
+vm.runInContext(source + `\nprogressLoading = false; setProgressSnapshot(progressStore.read()); globalThis.test = { getStored: () => progressStore.read().record, render, handleAction, setProgress: (value) => { sessionOnly = false; progressLoading = false; setProgressSnapshot(progressStore.seed(value)); }, getProgress: () => progress };`, context);
 const t = context.test;
 const act = (dataset) => t.handleAction({ target: { closest: () => ({ dataset }) } });
 const ids = new Set(curriculum.getAllLessons().map((lesson) => lesson.id));
@@ -72,7 +74,7 @@ for (const explicit of [false, true]) {
   assert.match(app.innerHTML, /Next: /, "optional content remains reachable");
   assert.equal(focused, '.lesson-footer [data-cta-priority="primary"]');
   assert.equal(t.getProgress().lessonProgress[reading.id].conceptUnderstood, true);
-  assert.equal(JSON.parse(local.get(progressStoreModule.coordinatedKey(progressModule.progressKey("discovery")))).progress.lessonProgress[reading.id].conceptUnderstood, true);
+  assert.equal(t.getStored().progress.lessonProgress[reading.id].conceptUnderstood, true);
   window.location.hash = `#/lesson/${reading.id}`;
   t.render();
   assert.ok(app.innerHTML.includes(`data-lesson-heading>${reading.pages[0].title}`), "review opens the first page");
@@ -103,7 +105,7 @@ for (const explicit of [false, true]) {
   await act({ action: "sticker-dismiss" });
   assert.equal(focused, ".lesson-page .feedback");
   assert.equal(t.getProgress().lessonProgress[answerLesson.id].conceptUnderstood, true);
-  assert.equal(JSON.parse(local.get(progressStoreModule.coordinatedKey(progressModule.progressKey("discovery")))).progress.lessonProgress[answerLesson.id].attempts[answerPage.activity.id].count, 2);
+  assert.equal(t.getStored().progress.lessonProgress[answerLesson.id].attempts[answerPage.activity.id].count, 2);
 }
 
 const courtState = progressModule.createFreshProgress();

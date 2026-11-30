@@ -68,13 +68,49 @@ async function expectScreen(page, nav, expected, { timeout = 5_000 } = {}) {
   assert.deepEqual(actual, expected, page.errors.length ? `JavaScript errors: ${page.errors.join(" | ")}` : undefined);
 }
 
-// Opens the root page in a fresh context and waits until the app rendered it.
+// The loading notice moves controls when it closes, so wait before pointer input.
+async function waitForStorageReady(page) {
+  await page.waitFor('document.querySelector("#storage-notice")?.hidden');
+}
+
+// Opens the root page in a fresh context and waits for initialization.
 async function openRoot(device) {
   const page = await browser.newPage(device.viewport);
   await page.goto(`${server.url}/`);
   await page.waitFor(`document.querySelector("main#main-content")?.dataset.view === "home"`);
+  await waitForStorageReady(page);
   return page;
 }
+
+it("waits for storage initialization before navigating", async () => {
+  const initScript = `(() => {
+    const descriptor = Object.getOwnPropertyDescriptor(IDBRequest.prototype, "onsuccess");
+    Object.defineProperty(IDBOpenDBRequest.prototype, "onsuccess", {
+      configurable: true,
+      get: descriptor.get,
+      set(handler) {
+        descriptor.set.call(this, function(event) {
+          const request = this;
+          window.releaseDatabaseOpen = () => handler.call(request, event);
+        });
+      },
+    });
+  })()`;
+  const page = await browser.newPage({ initScript });
+  try {
+    await page.goto(`${server.url}/`);
+    await page.waitFor('typeof window.releaseDatabaseOpen === "function"');
+    let ready = false;
+    const waiting = waitForStorageReady(page).then(() => { ready = true; });
+    assert.equal(await page.evaluate('document.querySelector("#storage-notice").hidden'), false);
+    assert.equal(ready, false);
+    await page.evaluate('window.releaseDatabaseOpen()');
+    await waiting;
+    await page.click('.desktop-nav [data-nav-area="practice"]');
+    await expectScreen(page, ".desktop-nav", { hash: "#/practice", view: "practice", current: ["practice"] });
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
 
 for (const device of DEVICES) {
   describe(device.name, () => {
@@ -116,6 +152,7 @@ for (const [hash, view] of [["#/", "home"], ["#/lesson/court-orientation?page=wh
     try {
       await page.goto(`${server.url}/${hash}`);
       await page.waitFor(`document.querySelector("main")?.dataset.view === "${view}"`);
+      await waitForStorageReady(page);
       await page.evaluate('document.querySelector(".skip-link").focus()');
       await page.pressEnter();
       await page.waitFor('document.activeElement?.id === "main-content"');
@@ -130,6 +167,7 @@ it("restores keyboard focus after changing Court Lab modes", async () => {
   try {
     await page.goto(`${server.url}/#/court-lab`);
     await page.waitFor('document.querySelector("main")?.dataset.view === "court"');
+    await waitForStorageReady(page);
     await page.evaluate('document.querySelector(\'[data-action="court-mode"][data-mode="serve"]\').focus()');
     await page.pressEnter();
     await page.waitFor('document.activeElement?.dataset.action === "court-mode" && document.activeElement.dataset.mode === "serve" && document.activeElement.getAttribute("aria-pressed") === "true"');
@@ -154,6 +192,7 @@ it("opens the ungated doubles walkthrough from Library and reveals the next serv
   try {
     await page.goto(`${server.url}/#/library?view=rules`);
     await page.waitFor('document.querySelector("main")?.dataset.view === "library"');
+    await waitForStorageReady(page);
     await page.evaluate('document.documentElement.style.scrollBehavior = "auto"');
     await page.click("[data-scoring-link]");
     await page.waitFor('document.querySelector("main")?.dataset.view === "scoring"');
@@ -212,6 +251,7 @@ it("opens from Keep Score on mobile and stops singles autoplay at the prediction
   try {
     await page.goto(`${server.url}/#/learn`);
     await page.waitFor('document.querySelector("main")?.dataset.view === "learn"');
+    await waitForStorageReady(page);
     const unit = '[data-unit-id="unit-3"]';
     await page.evaluate(`document.documentElement.style.scrollBehavior = "auto"`);
     await page.tap(`${unit} > summary`);
@@ -258,6 +298,7 @@ for (const viewport of [
     try {
       await page.goto(`${server.url}/#/scoring`);
       await page.waitFor('document.querySelector("main")?.dataset.view === "scoring"');
+      await waitForStorageReady(page);
       await page.evaluate('document.documentElement.style.scrollBehavior = "auto"');
       assert.equal(await page.evaluate(`!!document.querySelector('${walkDiagram} .scoring-serve-ball')`), false);
       for (const format of ["doubles", "singles"]) {
@@ -311,6 +352,7 @@ it("simulates scoring, service handoffs, scenarios and game completion", async (
   try {
     await page.goto(`${server.url}/#/scoring`);
     await page.waitFor('!!document.querySelector("[data-sim-diagram] .scoring-court")');
+    await waitForStorageReady(page);
     await page.evaluate('document.documentElement.style.scrollBehavior = "auto"');
     const state = () => page.evaluate(`({call: [...document.querySelectorAll('[data-sim-call] strong')].map(x => +x.textContent), server: document.querySelector('[data-sim-diagram] .is-serving span')?.textContent, status: document.querySelector('[data-sim-status]').textContent})`);
     assert.deepEqual((await state()).call, [0, 0, 2]);
