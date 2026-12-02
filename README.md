@@ -142,6 +142,12 @@ node --test --experimental-test-coverage tests/*.test.js
 
 The line, branch, and function coverage report appears in the terminal after the test results. This command does not include the separate browser tests.
 
+To run coverage for a single test file, pass its path instead:
+
+```sh
+node --test --experimental-test-coverage tests/progress-store.test.js
+```
+
 For changes affecting browser behavior, also run `npm run test:ui`. It starts a temporary local server and exercises navigation and shared-storage progress in headless Chrome/Chromium. Set `CHROME_PATH` if the browser is not found. These tests use the Chrome DevTools Protocol, not Playwright, and are separate from `npm run check` because the Vercel build has no browser. Manual accessibility and device testing remain separate; see the [architecture guide](docs/ARCHITECTURE.md#checks-and-their-limits).
 
 GitHub Actions runs `npm run check` and `npm run test:ui` on Node.js 22 for pull requests and pushes to `main`. The security workflow also runs `npm audit` and CodeQL on those events and weekly on `main`. The npm audit reports known advisories and fails on high or critical findings. CodeQL findings appear under **Security → Code scanning**. The separate Gitleaks workflow checks for committed secrets on pushes and pull requests. Once these workflows are on `main`, you can also start them manually from the **Actions** tab.
